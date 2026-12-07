@@ -10,6 +10,7 @@ import io.embrace.android.embracesdk.semconv.EmbSessionAttributes
 import io.embrace.android.embracesdk.semconv.EmbTelemetryAttributes
 import io.embrace.android.embracesdk.testframework.SdkIntegrationTestRule
 import io.opentelemetry.kotlin.semconv.SessionAttributes
+import io.opentelemetry.kotlin.semconv.UserAttributes
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Rule
@@ -86,7 +87,12 @@ internal class UserSessionApiTest {
                     "emb.usage.set_user_email" to "1",
                     "emb.usage.set_user_identifier" to "1",
                     EmbSessionAttributes.EMB_PRIVATE_SEQUENCE_ID to "9",
-                    EmbSessionAttributes.EMB_STARTUP_DURATION to "0"
+                    EmbSessionAttributes.EMB_STARTUP_DURATION to "0",
+                    // User identity stamped on the session span (#6), and the identifier as OTel `user.id`.
+                    EmbSessionAttributes.EMB_USER_ID to "some id",
+                    EmbSessionAttributes.EMB_USERNAME to "John Doe",
+                    EmbSessionAttributes.EMB_USER_EMAIL to "user@email.com",
+                    UserAttributes.USER_ID to "some id",
                 ).toSortedMap()
 
                 assertEquals(expected, attributesToCheck)

@@ -4,6 +4,7 @@ import io.embrace.android.embracesdk.core.BuildConfig
 import io.embrace.android.embracesdk.internal.arch.InstrumentationProvider
 import io.embrace.android.embracesdk.internal.arch.attrs.toEmbraceAttributeName
 import io.embrace.android.embracesdk.internal.arch.state.AppState
+import io.embrace.android.embracesdk.internal.arch.state.AppStateListener
 import io.embrace.android.embracesdk.internal.instrumentation.crash.jvm.JvmCrashDataSource
 import io.embrace.android.embracesdk.internal.instrumentation.crash.ndk.NativeCrashDataSource
 import io.embrace.android.embracesdk.internal.instrumentation.network.NetworkStateDataSource
@@ -16,7 +17,9 @@ import io.embrace.android.embracesdk.internal.utils.Provider
 import io.embrace.android.embracesdk.internal.worker.Worker
 import io.embrace.android.embracesdk.semconv.EmbSessionAttributes
 import io.opentelemetry.kotlin.semconv.SessionAttributes
+import io.opentelemetry.kotlin.semconv.UserAttributes
 import java.util.ServiceLoader
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Performs bootstrapping by setting required values where there is an interdependency
@@ -45,6 +48,8 @@ internal fun ModuleGraph.postInit() {
         logModule.logOrchestrator.onLogsAdded()
     }
 
+    exportUserIdentifier()
+
     essentialServiceModule.telemetryDestination.sessionUpdateAction =
         userSessionOrchestrationModule.sessionOrchestrator::onSessionDataUpdate
     essentialServiceModule.telemetryDestination.currentStatesProvider =
@@ -71,6 +76,12 @@ internal fun ModuleGraph.registerListeners() {
         }
 
         appStateTracker.addListener(dataCaptureServiceModule.appStartupDataCollector)
+
+        // Live logs for external OTel exporters are batched; send what is queued before the process may be killed.
+        appStateTracker.addListener(object : AppStateListener {
+            override fun onBackground() = openTelemetryModule.otelSdkConfig.flushLiveLogExport()
+            override fun onForeground() = Unit
+        })
 
         threadBlockageService?.let {
             appStateTracker.addListener(it)
@@ -177,6 +188,21 @@ internal fun ModuleGraph.markSdkInitComplete() {
     initModule.logger.logInfo(startMsg)
 }
 
+/**
+ * Exports the user identifier (Embrace.setUserIdentifier) as the OTel attribute `user.id` on every span at start
+ * and on every log/event. Only the identifier is exported, never the user name or email, so callers must pass an
+ * opaque (pseudonymous) ID. The session span's `user.id` is kept current by the user service, like
+ * `emb.user.identifier`.
+ */
+private fun ModuleGraph.exportUserIdentifier() {
+    val userService = essentialServiceModule.userService
+    val current = AtomicReference(userService.getUserInfo().userId?.takeIf { it.isNotBlank() })
+    openTelemetryModule.otelSdkConfig.userIdProvider = current::get
+    userService.addUserInfoListener {
+        current.set(userService.getUserInfo().userId?.takeIf { it.isNotBlank() })
+    }
+}
+
 private fun ModuleGraph.eventMetadataSupplierProvider(): Provider<Map<String, String>> {
     return {
         mutableMapOf<String, String>().apply {
@@ -189,6 +215,7 @@ private fun ModuleGraph.eventMetadataSupplierProvider(): Provider<Map<String, St
             }
             val state = sessionState ?: essentialServiceModule.appStateTracker.getAppState()
             put(EmbSessionAttributes.EMB_STATE, state.description)
+            openTelemetryModule.otelSdkConfig.userIdProvider()?.let { put(UserAttributes.USER_ID, it) }
             putAll(
                 essentialServiceModule.userSessionPropertiesService
                     .getProperties()

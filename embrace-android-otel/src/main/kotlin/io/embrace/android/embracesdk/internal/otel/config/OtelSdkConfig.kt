@@ -1,9 +1,12 @@
 package io.embrace.android.embracesdk.internal.otel.config
 
 import io.embrace.android.embracesdk.internal.SystemInfo
+import io.embrace.android.embracesdk.internal.otel.logs.BatchingLogRecordExporter
 import io.embrace.android.embracesdk.internal.otel.logs.DefaultLogRecordExporter
 import io.embrace.android.embracesdk.internal.otel.logs.DefaultLogRecordProcessor
+import io.embrace.android.embracesdk.internal.otel.logs.LiveExportFilteringLogRecordProcessor
 import io.embrace.android.embracesdk.internal.otel.logs.LogSink
+import io.embrace.android.embracesdk.internal.otel.logs.isProcessTerminatingCrash
 import io.embrace.android.embracesdk.internal.otel.sdk.IdGenerator
 import io.embrace.android.embracesdk.internal.otel.spans.DefaultSpanExporter
 import io.embrace.android.embracesdk.internal.otel.spans.EmbraceSpanProcessor
@@ -12,6 +15,7 @@ import io.embrace.android.embracesdk.internal.utils.EmbTrace
 import io.opentelemetry.kotlin.attributes.AttributesMutator
 import io.opentelemetry.kotlin.logging.export.LogRecordExporter
 import io.opentelemetry.kotlin.logging.export.LogRecordProcessor
+import io.opentelemetry.kotlin.logging.model.ReadableLogRecord
 import io.opentelemetry.kotlin.semconv.AndroidAttributes
 import io.opentelemetry.kotlin.semconv.DeviceAttributes
 import io.opentelemetry.kotlin.semconv.OsAttributes
@@ -19,6 +23,7 @@ import io.opentelemetry.kotlin.semconv.ServiceAttributes
 import io.opentelemetry.kotlin.semconv.TelemetryAttributes
 import io.opentelemetry.kotlin.tracing.export.SpanExporter
 import io.opentelemetry.kotlin.tracing.export.SpanProcessor
+import kotlinx.coroutines.runBlocking
 import java.util.concurrent.ConcurrentHashMap
 
 class OtelSdkConfig(
@@ -34,6 +39,13 @@ class OtelSdkConfig(
 ) {
 
     private val customAttributes: MutableMap<String, String> = ConcurrentHashMap()
+
+    /**
+     * Supplies the current user identifier for the `user.id` span attribute. Set during SDK init, once the
+     * user service exists; read on every span start.
+     */
+    @Volatile
+    var userIdProvider: () -> String? = { null }
 
     val resourceAction: AttributesMutator.() -> Unit
         get() = {
@@ -76,6 +88,28 @@ class OtelSdkConfig(
         exportEnabled = false
     }
 
+    @Volatile
+    private var liveCrashExportEnabled: Boolean = true
+
+    /**
+     * Whether a log should be exported live to the external exporters and processors. Crash logs are held back when
+     * live crash export is disabled.
+     */
+    private val liveExportFilter: (ReadableLogRecord) -> Boolean = {
+        liveCrashExportEnabled || !it.isProcessTerminatingCrash()
+    }
+
+    /**
+     * Stops JVM and React Native crash logs from being exported live to the external exporters and processors. They
+     * are still persisted and are delivered once, by replaying them on the next launch.
+     *
+     * Used in OTel-only mode: a crash exported live from the dying process often still reaches the backend, and the
+     * replay then delivers it a second time.
+     */
+    fun disableLiveCrashExport() {
+        liveCrashExportEnabled = false
+    }
+
     private val spanExporter: SpanExporter by lazy {
         DefaultSpanExporter(
             spanSink = spanSink,
@@ -87,15 +121,40 @@ class OtelSdkConfig(
         EmbraceSpanProcessor(
             sessionIdProvider,
             processIdentifier,
-            spanExporter
+            spanExporter,
+            userIdProvider = { userIdProvider() },
         )
+    }
+
+    /**
+     * The external log exporters for live export, batched so each log is not its own export request. Null when no
+     * external log exporter is registered. Replay uses the exporters directly, not this.
+     */
+    private val liveLogExportBatcher: BatchingLogRecordExporter? by lazy {
+        externalLogExporters.toList().takeIf { it.isNotEmpty() }?.let { exporters ->
+            BatchingLogRecordExporter(
+                delegates = exporters,
+                isUrgent = { it.isProcessTerminatingCrash() },
+            )
+        }
+    }
+
+    /** Exports the live logs batched for external exporters soon, e.g. when the app goes to the background. */
+    fun flushLiveLogExport() {
+        liveLogExportBatcher?.requestFlush()
+    }
+
+    /** Exports the batched live logs now and waits for the result: for tests, which check exports right away. */
+    fun flushLiveLogExportNow() {
+        runBlocking { liveLogExportBatcher?.forceFlush() }
     }
 
     private val logRecordExporter: LogRecordExporter by lazy {
         DefaultLogRecordExporter(
             logSink = logSink,
-            externalExporters = externalLogExporters.toList(),
+            externalExporters = listOfNotNull(liveLogExportBatcher),
             exportCheck = exportCheck,
+            externalExportFilter = liveExportFilter,
         )
     }
 
@@ -113,6 +172,8 @@ class OtelSdkConfig(
 
     fun getExternalSpanProcessors(): List<SpanProcessor> = externalSpanProcessors.toList()
 
+    fun getExternalSpanExporters(): List<SpanExporter> = externalSpanExporters.toList()
+
     fun addLogExporter(logExporter: LogRecordExporter) {
         externalLogExporters.add(logExporter)
     }
@@ -122,6 +183,14 @@ class OtelSdkConfig(
     }
 
     fun getExternalLogRecordProcessors(): List<LogRecordProcessor> = externalLogRecordProcessors.toList()
+
+    /**
+     * The external log processors for the live pipeline, which skip logs that must not be exported live.
+     */
+    fun getLiveExternalLogRecordProcessors(): List<LogRecordProcessor> =
+        externalLogRecordProcessors.map { LiveExportFilteringLogRecordProcessor(it, liveExportFilter) }
+
+    fun getExternalLogExporters(): List<LogRecordExporter> = externalLogExporters.toList()
 
     fun hasConfiguredOtlpExport(): Boolean = externalLogExporters.isNotEmpty() || externalLogRecordProcessors.isNotEmpty() ||
         externalSpanExporters.isNotEmpty() || externalSpanProcessors.isNotEmpty()

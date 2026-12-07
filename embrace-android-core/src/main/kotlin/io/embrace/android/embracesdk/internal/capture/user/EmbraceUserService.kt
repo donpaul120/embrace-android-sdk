@@ -9,6 +9,7 @@ import io.embrace.android.embracesdk.internal.store.KeyValueStore
 import io.embrace.android.embracesdk.internal.utils.EmbTrace
 import io.embrace.android.embracesdk.internal.utils.Provider
 import io.embrace.android.embracesdk.semconv.EmbSessionAttributes
+import io.opentelemetry.kotlin.semconv.UserAttributes
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicReference
 import java.util.regex.Pattern
@@ -80,7 +81,7 @@ internal class EmbraceUserService(
         // value already matches — e.g. a persisted user id from a prior run/session that
         // matches what prepareForNewSession() would otherwise have to catch up on its own,
         // or a case where prepareForNewSession() ran before this value was ever known.
-        updateSessionAttribute(EmbSessionAttributes.EMB_USER_ID, userId)
+        updateUserIdSessionAttributes(userId)
         val currentUserId = userInfo().userId
         if (currentUserId != null && currentUserId == userId) {
             return
@@ -135,9 +136,18 @@ internal class EmbraceUserService(
         }
     }
 
+    /**
+     * The identifier goes on the session span twice: as Embrace's `emb.user.identifier` and as the OTel `user.id`
+     * (what OTel exporters receive). Both are applied together, so they always agree.
+     */
+    private fun updateUserIdSessionAttributes(userId: String?) {
+        updateSessionAttribute(EmbSessionAttributes.EMB_USER_ID, userId)
+        updateSessionAttribute(UserAttributes.USER_ID, userId?.takeIf { it.isNotBlank() })
+    }
+
     override fun prepareForNewSession() {
         val info = userInfo()
-        updateSessionAttribute(EmbSessionAttributes.EMB_USER_ID, info.userId)
+        updateUserIdSessionAttributes(info.userId)
         updateSessionAttribute(EmbSessionAttributes.EMB_USERNAME, info.username)
         updateSessionAttribute(EmbSessionAttributes.EMB_USER_EMAIL, info.email)
     }
