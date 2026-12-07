@@ -175,6 +175,8 @@ internal class SdkIntegrationTestRule(
             }
         }
         testCaseAction(action)
+        // Live logs for external exporters are batched: export them before checking what was exported.
+        bootstrapper.openTelemetryModule.otelSdkConfig.flushLiveLogExportNow()
         assertAction(payloadAssertion)
         spanExporter.failOnDuplicate()
         otelExportAssertion(otelAssertion)

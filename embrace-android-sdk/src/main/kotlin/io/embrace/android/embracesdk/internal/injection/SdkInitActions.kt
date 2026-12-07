@@ -4,6 +4,7 @@ import io.embrace.android.embracesdk.core.BuildConfig
 import io.embrace.android.embracesdk.internal.arch.InstrumentationProvider
 import io.embrace.android.embracesdk.internal.arch.attrs.toEmbraceAttributeName
 import io.embrace.android.embracesdk.internal.arch.state.AppState
+import io.embrace.android.embracesdk.internal.arch.state.AppStateListener
 import io.embrace.android.embracesdk.internal.instrumentation.crash.jvm.JvmCrashDataSource
 import io.embrace.android.embracesdk.internal.instrumentation.crash.ndk.NativeCrashDataSource
 import io.embrace.android.embracesdk.internal.instrumentation.network.NetworkStateDataSource
@@ -75,6 +76,12 @@ internal fun ModuleGraph.registerListeners() {
         }
 
         appStateTracker.addListener(dataCaptureServiceModule.appStartupDataCollector)
+
+        // Live logs for external OTel exporters are batched; send what is queued before the process may be killed.
+        appStateTracker.addListener(object : AppStateListener {
+            override fun onBackground() = openTelemetryModule.otelSdkConfig.flushLiveLogExport()
+            override fun onForeground() = Unit
+        })
 
         threadBlockageService?.let {
             appStateTracker.addListener(it)

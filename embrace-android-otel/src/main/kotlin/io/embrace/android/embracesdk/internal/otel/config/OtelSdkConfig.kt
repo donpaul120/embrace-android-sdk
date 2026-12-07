@@ -1,6 +1,7 @@
 package io.embrace.android.embracesdk.internal.otel.config
 
 import io.embrace.android.embracesdk.internal.SystemInfo
+import io.embrace.android.embracesdk.internal.otel.logs.BatchingLogRecordExporter
 import io.embrace.android.embracesdk.internal.otel.logs.DefaultLogRecordExporter
 import io.embrace.android.embracesdk.internal.otel.logs.DefaultLogRecordProcessor
 import io.embrace.android.embracesdk.internal.otel.logs.LiveExportFilteringLogRecordProcessor
@@ -22,6 +23,7 @@ import io.opentelemetry.kotlin.semconv.ServiceAttributes
 import io.opentelemetry.kotlin.semconv.TelemetryAttributes
 import io.opentelemetry.kotlin.tracing.export.SpanExporter
 import io.opentelemetry.kotlin.tracing.export.SpanProcessor
+import kotlinx.coroutines.runBlocking
 import java.util.concurrent.ConcurrentHashMap
 
 class OtelSdkConfig(
@@ -124,10 +126,33 @@ class OtelSdkConfig(
         )
     }
 
+    /**
+     * The external log exporters for live export, batched so each log is not its own export request. Null when no
+     * external log exporter is registered. Replay uses the exporters directly, not this.
+     */
+    private val liveLogExportBatcher: BatchingLogRecordExporter? by lazy {
+        externalLogExporters.toList().takeIf { it.isNotEmpty() }?.let { exporters ->
+            BatchingLogRecordExporter(
+                delegates = exporters,
+                isUrgent = { it.isProcessTerminatingCrash() },
+            )
+        }
+    }
+
+    /** Exports the live logs batched for external exporters soon, e.g. when the app goes to the background. */
+    fun flushLiveLogExport() {
+        liveLogExportBatcher?.requestFlush()
+    }
+
+    /** Exports the batched live logs now and waits for the result: for tests, which check exports right away. */
+    fun flushLiveLogExportNow() {
+        runBlocking { liveLogExportBatcher?.forceFlush() }
+    }
+
     private val logRecordExporter: LogRecordExporter by lazy {
         DefaultLogRecordExporter(
             logSink = logSink,
-            externalExporters = externalLogExporters.toList(),
+            externalExporters = listOfNotNull(liveLogExportBatcher),
             exportCheck = exportCheck,
             externalExportFilter = liveExportFilter,
         )

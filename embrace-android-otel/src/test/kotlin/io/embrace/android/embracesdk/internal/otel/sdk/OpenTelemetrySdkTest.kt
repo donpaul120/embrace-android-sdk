@@ -93,6 +93,7 @@ internal class OpenTelemetrySdkTest {
         sdk.sdkLogger.emit(body = "crash", attributes = { setStringAttribute("emb.type", "sys.android.crash") })
         sdk.sdkLogger.emit(body = "rn crash", attributes = { setStringAttribute("emb.type", "sys.android.react_native_crash") })
         sdk.sdkLogger.emit(body = "log", attributes = { setStringAttribute("emb.type", "sys.log") })
+        configuration.flushLiveLogExportNow()
 
         assertEquals(listOf("log"), logExporter.exportedLogs.map { it.body?.toString() })
         assertEquals(3, logSink.logsForNextBatch().size)
@@ -118,6 +119,7 @@ internal class OpenTelemetrySdkTest {
     @Test
     fun `check resource added by sdk logger`() {
         sdk.sdkLogger.emit()
+        configuration.flushLiveLogExportNow()
         checkNotNull(logExporter.exportedLogs).single().resource.assertExpectedAttributes(
             expectedServiceName = configuration.packageName,
             expectedServiceVersion = configuration.appVersion,
@@ -157,6 +159,7 @@ internal class OpenTelemetrySdkTest {
     @Test
     fun `sdk name and version used as instrumentation scope for logger instance used by embrace`() {
         sdk.sdkLogger.emit()
+        configuration.flushLiveLogExportNow()
         with(logExporter.exportedLogs.single().instrumentationScopeInfo) {
             assertEquals(configuration.sdkName, name)
             assertEquals(configuration.sdkVersion, version)
@@ -173,6 +176,7 @@ internal class OpenTelemetrySdkTest {
             schemaUrl = "url"
         )
         logger.emit()
+        configuration.flushLiveLogExportNow()
         with(logExporter.exportedLogs.single().instrumentationScopeInfo) {
             assertEquals("testScope", name)
             assertEquals("v1", version)
