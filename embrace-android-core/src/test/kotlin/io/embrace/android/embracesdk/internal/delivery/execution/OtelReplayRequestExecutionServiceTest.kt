@@ -6,6 +6,7 @@ import io.embrace.android.embracesdk.fakes.FakeKeyValueStore
 import io.embrace.android.embracesdk.fakes.FakeLogRecordExporter
 import io.embrace.android.embracesdk.fakes.FakeLogRecordProcessor
 import io.embrace.android.embracesdk.fakes.FakeOtelKotlinClock
+import io.embrace.android.embracesdk.fakes.FakeReadWriteLogRecord
 import io.embrace.android.embracesdk.fakes.FakeSpanExporter
 import io.embrace.android.embracesdk.fakes.FakeSpanService
 import io.embrace.android.embracesdk.internal.SystemInfo
@@ -14,6 +15,7 @@ import io.embrace.android.embracesdk.internal.otel.ReplayExport
 import io.embrace.android.embracesdk.internal.otel.config.OtelSdkConfig
 import io.embrace.android.embracesdk.internal.otel.logs.EventServiceImpl
 import io.embrace.android.embracesdk.internal.otel.logs.LogSinkImpl
+import io.embrace.android.embracesdk.internal.otel.payload.toEmbracePayload
 import io.embrace.android.embracesdk.internal.otel.sdk.OtelSdkWrapper
 import io.embrace.android.embracesdk.internal.otel.spans.SpanSinkImpl
 import io.embrace.android.embracesdk.internal.payload.Attribute
@@ -270,6 +272,21 @@ internal class OtelReplayRequestExecutionServiceTest {
         assertEquals("java.lang.IllegalStateException", replayed.attributes["exception.type"])
         assertEquals("abc123", replayed.attributes["log.record.uid"])
         assertEquals("true", replayed.attributes["emb.delivery.replayed"])
+    }
+
+    /**
+     * Pins the severity mapping: [toEmbracePayload] stores the [SeverityNumber] enum ordinal, not the OTel severity
+     * number, and replay must read it back the same way. If either side changes, this test fails.
+     */
+    @Test
+    fun `every severity survives persistence and replay unchanged`() {
+        SeverityNumber.entries.forEach { severity ->
+            val persisted = FakeReadWriteLogRecord(severityNumber = severity).toEmbracePayload().severityNumber
+            assertEquals(severity.ordinal, persisted)
+
+            assertEquals(ExecutionResult.Success, deliver(SupportedEnvelopeType.CRASH, crashLog.copy(severityNumber = persisted)))
+            assertEquals(severity, exporter.exportedLogs.last().severityNumber)
+        }
     }
 
     @Test

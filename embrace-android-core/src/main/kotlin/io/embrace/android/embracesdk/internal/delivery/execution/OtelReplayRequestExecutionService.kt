@@ -63,6 +63,11 @@ import java.util.zip.GZIPInputStream
  * session's last periodic cache can still be resurrected as a second SESSION envelope whose blockages lack the
  * sequence id, so blockages from sessions that ended in a replayed JVM crash are not replayed. This relies on CRASH
  * envelopes being delivered before SESSION envelopes, which the delivery priority order guarantees.
+ *
+ * That dedupe only holds within one app launch: the set of sessions that ended in a JVM crash is kept in memory. If the
+ * crash is delivered in one launch and the session's cached envelope only in a later one (e.g. the process dies in
+ * between, or the crash is given up), that session's blockages can be replayed even though they were exported live.
+ * Within one payload, a blockage present in both the spans and the span snapshots is replayed once (by span ID).
  */
 class OtelReplayRequestExecutionService(
     private val replayLoggerProvider: () -> ExternalReplayLogger?,
