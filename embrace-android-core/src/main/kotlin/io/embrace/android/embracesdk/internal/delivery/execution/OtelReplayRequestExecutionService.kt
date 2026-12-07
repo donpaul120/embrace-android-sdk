@@ -2,6 +2,7 @@ package io.embrace.android.embracesdk.internal.delivery.execution
 
 import io.embrace.android.embracesdk.internal.arch.schema.EmbType
 import io.embrace.android.embracesdk.internal.arch.schema.PrivateSpan
+import io.embrace.android.embracesdk.internal.clock.Clock
 import io.embrace.android.embracesdk.internal.delivery.SupportedEnvelopeType
 import io.embrace.android.embracesdk.internal.logging.InternalErrorType
 import io.embrace.android.embracesdk.internal.logging.InternalLogger
@@ -16,9 +17,11 @@ import io.embrace.android.embracesdk.internal.payload.SessionPartPayload
 import io.embrace.android.embracesdk.internal.payload.Span
 import io.embrace.android.embracesdk.internal.serialization.PlatformSerializer
 import io.embrace.android.embracesdk.internal.session.getSessionId
+import io.embrace.android.embracesdk.internal.store.KeyValueStore
 import io.embrace.android.embracesdk.semconv.EmbSessionAttributes
 import io.opentelemetry.kotlin.logging.Logger
 import io.opentelemetry.kotlin.logging.SeverityNumber
+import io.opentelemetry.kotlin.semconv.LogAttributes
 import io.opentelemetry.kotlin.semconv.SessionAttributes
 import io.opentelemetry.kotlin.tracing.SpanKind
 import java.io.InputStream
@@ -42,6 +45,15 @@ import java.util.zip.GZIPInputStream
  * A payload is only reported as delivered once the replay pipeline has been flushed and every exporter succeeded.
  * Otherwise it is kept and retried, so a crash is not lost when the device is offline on the next launch.
  *
+ * Retries are bounded, so a collector that keeps rejecting telemetry does not cause endless retries:
+ *
+ * - after [maxAttempts] failed exports the payload is given up (deleted), counting attempts across launches in
+ *   [store] because the scheduler's own retry count starts again at zero on every launch;
+ * - telemetry older than [maxAgeMs] (by the time it was recorded) is given up without being exported.
+ *
+ * Giving up is reported as an internal error. Disk use is also bounded by payload storage (at most 500 files, and
+ * files older than 7 days are pruned).
+ *
  * Crashes may be delivered twice. External exporters are called synchronously on the crashing thread, so a fast,
  * synchronous exporter can deliver the crash live before the process dies, and it is replayed again here. Replayed
  * telemetry carries [REPLAYED_ATTRIBUTE] so backends can deduplicate on `log.record.uid`. A retry after a partial
@@ -56,8 +68,14 @@ class OtelReplayRequestExecutionService(
     private val replayLoggerProvider: () -> ExternalReplayLogger?,
     private val serializer: PlatformSerializer,
     private val logger: InternalLogger,
+    private val clock: Clock,
+    private val store: KeyValueStore? = null,
     private val replayTracerProvider: () -> ExternalReplayTracer? = { null },
+    private val maxAttempts: Int = DEFAULT_MAX_ATTEMPTS,
+    private val maxAgeMs: Long = DEFAULT_MAX_AGE_MS,
 ) : RequestExecutionService {
+
+    private val attempts = ReplayAttempts(store)
 
     /** Sessions that ended in a JVM crash, whose thread blockages were exported live when the session ended. */
     private val sessionsEndedByJvmCrash: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -82,8 +100,16 @@ class OtelReplayRequestExecutionService(
             }
             val logs = envelope.data.logs?.filter(::isReplayable).orEmpty()
             logs.mapNotNullTo(sessionsEndedByJvmCrash) { it.attributes?.findAttributeValue(SESSION_ID_ATTRIBUTE) }
-            logs.forEach { replay(replayLogger.logger, it) }
-            logs.isNotEmpty()
+            if (logs.isEmpty()) {
+                return@readAndReplay null
+            }
+            ReplayBatch(
+                id = "crash:" + logs.joinToString(",") {
+                    it.attributes?.findAttributeValue(LogAttributes.LOG_RECORD_UID) ?: it.timeUnixNano.toString()
+                },
+                recordedAtNanos = logs.mapNotNull { it.timeUnixNano }.minOrNull(),
+                replay = { logs.forEach { replay(replayLogger.logger, it) } },
+            )
         }
     }
 
@@ -95,32 +121,118 @@ class OtelReplayRequestExecutionService(
             }
             val sessionId = envelope.getSessionId()
             if (sessionId != null && sessionId in sessionsEndedByJvmCrash) {
-                return@readAndReplay false
+                return@readAndReplay null
             }
             val blockages = ((envelope.data.spans ?: emptyList()) + (envelope.data.spanSnapshots ?: emptyList()))
                 .filter(::isUnexportedThreadBlockage)
                 .distinctBy { it.spanId }
-            blockages.forEach { replay(replayTracer, it, sessionId) }
-            blockages.isNotEmpty()
+            if (blockages.isEmpty()) {
+                return@readAndReplay null
+            }
+            ReplayBatch(
+                id = "blockage:" + blockages.joinToString(",") { it.spanId ?: it.startTimeNanos.toString() },
+                recordedAtNanos = blockages.mapNotNull { it.startTimeNanos }.minOrNull(),
+                replay = { blockages.forEach { replay(replayTracer, it, sessionId) } },
+            )
         }
     }
 
     /**
-     * Runs [replay], which returns whether it replayed anything, then flushes the pipeline. An unreadable payload is
-     * not retried because it will not become readable; a failed export is, because the exporter may recover.
+     * Telemetry read from one payload that still needs exporting.
      *
-     * Both run inside [ReplayExport.run], so Java-backed exporters wait for and report their real result.
+     * @param id identifies the telemetry across launches (crash log UIDs or blockage span IDs), to count attempts.
+     * @param recordedAtNanos when the oldest of it was recorded, for the age limit.
      */
-    private fun readAndReplay(flush: () -> Boolean, replay: () -> Boolean): ExecutionResult = ReplayExport.run {
-        val replayed = try {
-            replay()
+    private class ReplayBatch(val id: String, val recordedAtNanos: Long?, val replay: () -> Unit)
+
+    /**
+     * Reads the payload with [read] (null when there is nothing to replay), replays it, then flushes the pipeline.
+     * An unreadable payload is not retried because it will not become readable; a failed export is, because the
+     * exporter may recover, until the attempt or age limit is reached.
+     *
+     * Replay and flush run inside [ReplayExport.run], so Java-backed exporters wait for and report their real result.
+     */
+    private fun readAndReplay(flush: () -> Boolean, read: () -> ReplayBatch?): ExecutionResult = ReplayExport.run {
+        val batch = try {
+            read() ?: return@run ExecutionResult.Success
         } catch (exc: Throwable) {
             logger.trackInternalError(InternalErrorType.PayloadDeliveryFail, exc)
             return@run ExecutionResult.Incomplete(exc, retry = false)
         }
-        when {
-            !replayed || flush() -> ExecutionResult.Success
-            else -> ExecutionResult.Incomplete(IllegalStateException("Replay to external OTel exporters failed"), retry = true)
+        val ageMs = batch.recordedAtNanos?.let { clock.now() - it / NANOS_PER_MILLI }
+        if (ageMs != null && ageMs > maxAgeMs) {
+            return@run giveUp(batch, "older than $maxAgeMs ms")
+        }
+        if (attempts.get(batch.id) >= maxAttempts) {
+            return@run giveUp(batch, "already failed $maxAttempts times")
+        }
+        try {
+            batch.replay()
+        } catch (exc: Throwable) {
+            logger.trackInternalError(InternalErrorType.PayloadDeliveryFail, exc)
+            attempts.forget(batch.id)
+            return@run ExecutionResult.Incomplete(exc, retry = false)
+        }
+        if (flush()) {
+            attempts.forget(batch.id)
+            return@run ExecutionResult.Success
+        }
+        val failed = attempts.increment(batch.id)
+        if (failed >= maxAttempts) {
+            giveUp(batch, "failed $failed times")
+        } else {
+            ExecutionResult.Incomplete(IllegalStateException("Replay to external OTel exporters failed"), retry = true)
+        }
+    }
+
+    /** Stops retrying: the scheduler deletes a payload whose result must not be retried. */
+    private fun giveUp(batch: ReplayBatch, reason: String): ExecutionResult {
+        attempts.forget(batch.id)
+        val exc = IllegalStateException("Gave up replaying ${batch.id.substringBefore(':')} to OTel exporters: $reason")
+        logger.trackInternalError(InternalErrorType.PayloadDeliveryFail, exc)
+        return ExecutionResult.Incomplete(exc, retry = false)
+    }
+
+    /**
+     * Failed replay attempts per [ReplayBatch.id], kept in [store] so they add up across launches. Without a store
+     * they are counted for this process only. At most [MAX_TRACKED_BATCHES] entries are kept.
+     */
+    private class ReplayAttempts(private val store: KeyValueStore?) {
+        private val inMemory = mutableMapOf<String, String>()
+
+        @Synchronized
+        fun get(id: String): Int = read()[id]?.toIntOrNull() ?: 0
+
+        @Synchronized
+        fun increment(id: String): Int {
+            val counts = read().toMutableMap()
+            val count = (counts[id]?.toIntOrNull() ?: 0) + 1
+            counts.remove(id)
+            while (counts.size >= MAX_TRACKED_BATCHES) {
+                counts.remove(counts.keys.first())
+            }
+            counts[id] = count.toString()
+            write(counts)
+            return count
+        }
+
+        @Synchronized
+        fun forget(id: String) {
+            val counts = read()
+            if (id in counts) {
+                write(counts - id)
+            }
+        }
+
+        private fun read(): Map<String, String> = store?.getStringMap(ATTEMPTS_KEY) ?: inMemory
+
+        private fun write(counts: Map<String, String>) {
+            if (store != null) {
+                store.edit { putStringMap(ATTEMPTS_KEY, counts) }
+            } else {
+                inMemory.clear()
+                inMemory.putAll(counts)
+            }
         }
     }
 
@@ -201,6 +313,15 @@ class OtelReplayRequestExecutionService(
     }
 
     private companion object {
+        /** Failed exports after which a payload is given up, counted across launches. */
+        const val DEFAULT_MAX_ATTEMPTS = 10
+
+        /** Age after which telemetry is given up without being exported: the same as payload storage keeps files. */
+        const val DEFAULT_MAX_AGE_MS = 7L * 24L * 60L * 60L * 1_000L
+
+        const val NANOS_PER_MILLI = 1_000_000L
+        const val ATTEMPTS_KEY = "io.embrace.otel.replay.failed_attempts"
+        const val MAX_TRACKED_BATCHES = 50
         const val EMB_TYPE = "emb.type"
         const val SESSION_ID_ATTRIBUTE = SessionAttributes.SESSION_ID
         const val SEQUENCE_ID_ATTRIBUTE = EmbSessionAttributes.EMB_PRIVATE_SEQUENCE_ID

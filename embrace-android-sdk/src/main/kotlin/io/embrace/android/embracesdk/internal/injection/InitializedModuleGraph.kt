@@ -133,6 +133,8 @@ internal class InitializedModuleGraph(
                             replayLoggerProvider = { openTelemetryModule.otelSdkWrapper.externalReplayLogger },
                             serializer = initModule.jsonSerializer,
                             logger = initModule.logger,
+                            clock = initModule.clock,
+                            store = coreModule.store,
                             replayTracerProvider = { openTelemetryModule.otelSdkWrapper.externalReplayTracer },
                         )
                     }

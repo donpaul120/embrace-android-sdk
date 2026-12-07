@@ -2,6 +2,7 @@ package io.embrace.android.embracesdk.internal.delivery.execution
 
 import io.embrace.android.embracesdk.fakes.FakeClock
 import io.embrace.android.embracesdk.fakes.FakeInternalLogger
+import io.embrace.android.embracesdk.fakes.FakeKeyValueStore
 import io.embrace.android.embracesdk.fakes.FakeLogRecordExporter
 import io.embrace.android.embracesdk.fakes.FakeLogRecordProcessor
 import io.embrace.android.embracesdk.fakes.FakeOtelKotlinClock
@@ -47,6 +48,11 @@ internal class OtelReplayRequestExecutionServiceTest {
     private lateinit var logger: FakeInternalLogger
     private val replayActiveDuringExport = mutableListOf<Boolean>()
     private lateinit var service: OtelReplayRequestExecutionService
+    private lateinit var wrapper: OtelSdkWrapper
+
+    /** Just after the crash in [crashLog] was recorded. */
+    private val clock = FakeClock(currentTime = 1_700_000_100_000)
+    private val store = FakeKeyValueStore()
     private val serializer = EmbraceSerializer()
 
     private val crashLog = Log(
@@ -125,7 +131,6 @@ internal class OtelReplayRequestExecutionServiceTest {
             })
             addSpanExporter(spanExporter)
         }
-        lateinit var wrapper: OtelSdkWrapper
         wrapper = OtelSdkWrapper(
             otelClock = FakeOtelKotlinClock(FakeClock()),
             configuration = config,
@@ -133,12 +138,124 @@ internal class OtelReplayRequestExecutionServiceTest {
             eventService = EventServiceImpl { wrapper.sdkLogger },
             useKotlinSdk = false,
         )
-        service = OtelReplayRequestExecutionService(
-            replayLoggerProvider = { wrapper.externalReplayLogger },
-            serializer = serializer,
-            logger = logger,
-            replayTracerProvider = { wrapper.externalReplayTracer },
+        service = newService()
+    }
+
+    /** A service as a new launch creates it: it shares only the persistent [store]. */
+    private fun newService(
+        store: FakeKeyValueStore? = this.store,
+        maxAttempts: Int = 3,
+    ) = OtelReplayRequestExecutionService(
+        replayLoggerProvider = { wrapper.externalReplayLogger },
+        serializer = serializer,
+        logger = logger,
+        clock = clock,
+        store = store,
+        replayTracerProvider = { wrapper.externalReplayTracer },
+        maxAttempts = maxAttempts,
+    )
+
+    @Test
+    fun `crash is given up after the maximum number of failed exports`() {
+        exporter.exportResult = OperationResultCode.Failure
+
+        assertTrue(deliver(SupportedEnvelopeType.CRASH, crashLog).shouldRetry)
+        assertTrue(deliver(SupportedEnvelopeType.CRASH, crashLog).shouldRetry)
+        val result = deliver(SupportedEnvelopeType.CRASH, crashLog)
+
+        assertTrue(result is ExecutionResult.Incomplete)
+        assertFalse(result.shouldRetry)
+        assertEquals(3, exporter.exportedLogs.size)
+        assertTrue(logger.internalErrorMessages.single().throwable?.message.orEmpty().contains("Gave up replaying crash"))
+    }
+
+    @Test
+    fun `failed attempts add up across launches`() {
+        exporter.exportResult = OperationResultCode.Failure
+        assertTrue(deliver(SupportedEnvelopeType.CRASH, crashLog).shouldRetry)
+        service = newService()
+        assertTrue(deliver(SupportedEnvelopeType.CRASH, crashLog).shouldRetry)
+        service = newService()
+
+        assertFalse(deliver(SupportedEnvelopeType.CRASH, crashLog).shouldRetry)
+    }
+
+    @Test
+    fun `a crash that already used up its attempts is given up without exporting it again`() {
+        exporter.exportResult = OperationResultCode.Failure
+        repeat(2) { deliver(SupportedEnvelopeType.CRASH, crashLog) }
+        service = newService(maxAttempts = 2)
+
+        assertFalse(deliver(SupportedEnvelopeType.CRASH, crashLog).shouldRetry)
+        assertEquals(2, exporter.exportedLogs.size)
+    }
+
+    @Test
+    fun `a successful export resets the failed attempts`() {
+        exporter.exportResult = OperationResultCode.Failure
+        repeat(2) { deliver(SupportedEnvelopeType.CRASH, crashLog) }
+        exporter.exportResult = OperationResultCode.Success
+
+        assertEquals(ExecutionResult.Success, deliver(SupportedEnvelopeType.CRASH, crashLog))
+        assertTrue(store.getStringMap("io.embrace.otel.replay.failed_attempts").orEmpty().isEmpty())
+    }
+
+    @Test
+    fun `different crashes have their own attempt counts`() {
+        exporter.exportResult = OperationResultCode.Failure
+        repeat(2) { deliver(SupportedEnvelopeType.CRASH, crashLog) }
+        val otherCrash = crashLog.copy(
+            attributes = crashLog.attributes.orEmpty().filter { it.key != "log.record.uid" } +
+                Attribute("log.record.uid", "def456"),
         )
+
+        assertTrue(deliver(SupportedEnvelopeType.CRASH, otherCrash).shouldRetry)
+    }
+
+    @Test
+    fun `without a store attempts are counted for this launch only`() {
+        exporter.exportResult = OperationResultCode.Failure
+        service = newService(store = null)
+        repeat(2) { assertTrue(deliver(SupportedEnvelopeType.CRASH, crashLog).shouldRetry) }
+
+        assertFalse(deliver(SupportedEnvelopeType.CRASH, crashLog).shouldRetry)
+    }
+
+    @Test
+    fun `crash older than the maximum age is given up without exporting it`() {
+        clock.setCurrentTime(1_700_000_000_000 + 8L * 24 * 60 * 60 * 1000)
+
+        val result = deliver(SupportedEnvelopeType.CRASH, crashLog)
+
+        assertTrue(result is ExecutionResult.Incomplete)
+        assertFalse(result.shouldRetry)
+        assertTrue(exporter.exportedLogs.isEmpty())
+        assertTrue(logger.internalErrorMessages.single().throwable?.message.orEmpty().contains("older than"))
+    }
+
+    @Test
+    fun `crash younger than the maximum age is still replayed`() {
+        clock.setCurrentTime(1_700_000_000_000 + 6L * 24 * 60 * 60 * 1000)
+
+        assertEquals(ExecutionResult.Success, deliver(SupportedEnvelopeType.CRASH, crashLog))
+    }
+
+    @Test
+    fun `thread blockage is given up after the maximum number of failed exports`() {
+        spanExporter.exportResult = OperationResultCode.Failure
+        val payload = SessionPartPayload(spans = listOf(sessionSpan, snapshotBlockage))
+
+        repeat(2) { assertTrue(deliverSession(payload).shouldRetry) }
+
+        assertFalse(deliverSession(payload).shouldRetry)
+    }
+
+    @Test
+    fun `old thread blockage is given up without exporting it`() {
+        clock.setCurrentTime(1_700_000_010_000 + 8L * 24 * 60 * 60 * 1000)
+
+        assertFalse(deliverSession(SessionPartPayload(spans = listOf(sessionSpan, snapshotBlockage))).shouldRetry)
+        assertTrue(spanExporter.exportedSpans.isEmpty())
     }
 
     @Test
