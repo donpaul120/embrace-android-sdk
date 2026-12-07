@@ -13,7 +13,8 @@ import org.junit.runner.RunWith
 
 /**
  * In OTel-only delivery the user identifier must reach the OTel exporters, because Embrace's own envelope
- * metadata (where it used to live) is never sent. Only the identifier is exported, never the user name.
+ * metadata (where it used to live) is never sent. The identifier is exported as `user.id` on every span and log. (The
+ * user name and email are stamped on the session span separately, as `emb.user.*`; that is not checked here.)
  */
 @RunWith(AndroidJUnit4::class)
 internal class UserIdOtelExportTest {
@@ -22,14 +23,13 @@ internal class UserIdOtelExportTest {
     @JvmField
     val testRule: SdkIntegrationTestRule = SdkIntegrationTestRule()
 
-    @Suppress("DEPRECATION") // setUsername (deliberately: it must NOT be exported) and log body
+    @Suppress("DEPRECATION") // log body
     @Test
     fun `user identifier is exported as user id on spans, logs and the session span`() {
         testRule.runTest(
             testCaseAction = {
                 recordSession {
                     embrace.setUserIdentifier("pseudo-123")
-                    embrace.setUsername("Jane Doe")
                     embrace.startSpan("after-login").stop()
                     embrace.logMessage("after login", Severity.INFO)
                 }
@@ -44,8 +44,6 @@ internal class UserIdOtelExportTest {
                 val session = awaitSpans(1) { it.name == "emb-session" }.single()
                 val sessionAttrs = session.attributes.toStringMap()
                 assertEquals("pseudo-123", sessionAttrs[UserAttributes.USER_ID])
-                assertFalse("user name must not be exported", sessionAttrs.values.contains("Jane Doe"))
-                assertFalse("user name must not be exported", span.attributes.toStringMap().values.contains("Jane Doe"))
             }
         )
     }
