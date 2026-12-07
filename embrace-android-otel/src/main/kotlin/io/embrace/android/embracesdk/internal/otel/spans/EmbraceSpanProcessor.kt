@@ -1,5 +1,6 @@
 package io.embrace.android.embracesdk.internal.otel.spans
 
+import io.embrace.android.embracesdk.internal.otel.sdk.toEmbraceObjectName
 import io.embrace.android.embracesdk.semconv.EmbSessionAttributes
 import io.opentelemetry.kotlin.context.Context
 import io.opentelemetry.kotlin.export.OperationResultCode
@@ -29,6 +30,11 @@ class EmbraceSpanProcessor(
         }
         // The user identifier set via Embrace.setUserIdentifier(), as OTel `user.id`. In OTel-only delivery
         // this is the only way it leaves the device (Embrace's own envelope metadata is never sent).
+        // Not on the session span: the user service keeps its `user.id` current as the user logs in and out, and a
+        // value set here at start could not be removed later.
+        if (span.name == SESSION_SPAN_NAME) {
+            return
+        }
         userIdProvider()?.takeIf { it.isNotBlank() }?.let { userId ->
             span.setStringAttribute(UserAttributes.USER_ID, userId)
         }
@@ -45,4 +51,9 @@ class EmbraceSpanProcessor(
     override fun isEndRequired() = true
     override suspend fun forceFlush(): OperationResultCode = OperationResultCode.Success
     override suspend fun shutdown(): OperationResultCode = OperationResultCode.Success
+
+    private companion object {
+        /** The OTel name of Embrace's session span (`session`, with the internal `emb-` prefix). */
+        val SESSION_SPAN_NAME = "session".toEmbraceObjectName()
+    }
 }

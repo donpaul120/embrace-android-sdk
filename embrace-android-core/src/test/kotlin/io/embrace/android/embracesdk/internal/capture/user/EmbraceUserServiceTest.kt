@@ -7,6 +7,7 @@ import io.embrace.android.embracesdk.fakes.FakeTelemetryDestination
 import io.embrace.android.embracesdk.internal.logging.InternalLogger
 import io.embrace.android.embracesdk.internal.payload.UserInfo
 import io.embrace.android.embracesdk.semconv.EmbSessionAttributes
+import io.opentelemetry.kotlin.semconv.UserAttributes
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -112,9 +113,17 @@ internal class EmbraceUserServiceTest {
             assertFalse(destination.attributes.containsKey(EmbSessionAttributes.EMB_USER_ID))
             setUserIdentifier("abc")
             assertEquals("abc", destination.attributes[EmbSessionAttributes.EMB_USER_ID])
+            assertEquals("abc", destination.attributes[UserAttributes.USER_ID])
             clearUserIdentifier()
             assertFalse(destination.attributes.containsKey(EmbSessionAttributes.EMB_USER_ID))
+            assertFalse(destination.attributes.containsKey(UserAttributes.USER_ID))
         }
+    }
+
+    @Test
+    fun testBlankUserIdentifierIsNotStampedAsOtelUserId() {
+        service.setUserIdentifier(" ")
+        assertFalse(destination.attributes.containsKey(UserAttributes.USER_ID))
     }
 
     @Test
@@ -126,6 +135,7 @@ internal class EmbraceUserServiceTest {
         destination.attributes.clear()
         service.setUserIdentifier("f0a923498c")
         assertEquals("f0a923498c", destination.attributes[EmbSessionAttributes.EMB_USER_ID])
+        assertEquals("f0a923498c", destination.attributes[UserAttributes.USER_ID])
     }
 
     @Test
@@ -147,6 +157,7 @@ internal class EmbraceUserServiceTest {
         destination.attributes.clear()
         service.prepareForNewSession()
         assertEquals("f0a923498c", destination.attributes[EmbSessionAttributes.EMB_USER_ID])
+        assertEquals("f0a923498c", destination.attributes[UserAttributes.USER_ID])
         assertEquals("Mr Test", destination.attributes[EmbSessionAttributes.EMB_USERNAME])
         assertEquals("test@example.com", destination.attributes[EmbSessionAttributes.EMB_USER_EMAIL])
     }

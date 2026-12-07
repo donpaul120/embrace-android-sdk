@@ -1,6 +1,7 @@
 package io.embrace.android.embracesdk.internal.otel.spans
 
 import io.embrace.android.embracesdk.fakes.FakeReadWriteSpan
+import io.embrace.android.embracesdk.fakes.FakeSpan
 import io.embrace.android.embracesdk.fakes.FakeSpanExporter
 import io.embrace.android.embracesdk.semconv.EmbSessionAttributes
 import io.opentelemetry.kotlin.NoopOpenTelemetry
@@ -40,6 +41,14 @@ class EmbraceSpanProcessorTest {
         val second = FakeReadWriteSpan()
         processor.onStart(second, NoopOpenTelemetry.context.implicit())
         assertEquals("d4e5f6", second.attributes[UserAttributes.USER_ID])
+    }
+
+    @Test
+    fun `user id is not added to the session span, whose user id the user service keeps current`() {
+        val processor = EmbraceSpanProcessor({ "sid" }, "pid", FakeSpanExporter(), userIdProvider = { "a1b2c3" })
+        val session = FakeReadWriteSpan(FakeSpan(name = "emb-session"))
+        processor.onStart(session, NoopOpenTelemetry.context.implicit())
+        assertFalse(session.attributes.containsKey(UserAttributes.USER_ID))
     }
 
     @Test

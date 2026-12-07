@@ -70,4 +70,40 @@ internal class UserIdOtelExportTest {
             }
         )
     }
+
+    @Test
+    fun `a stored user identifier is on every session span without being set again`() {
+        testRule.runTest(
+            setupAction = {
+                getStore().edit { putString("io.embrace.userid", "pseudo-123") }
+            },
+            testCaseAction = {
+                recordSession()
+                recordSession()
+            },
+            otelExportAssertion = {
+                val sessions = awaitSpans(2) { it.name == "emb-session" }
+                sessions.forEach { assertEquals("pseudo-123", it.attributes.toStringMap()[UserAttributes.USER_ID]) }
+            }
+        )
+    }
+
+    @Test
+    fun `user identifier cleared during a session that started with it is not on that session span`() {
+        testRule.runTest(
+            testCaseAction = {
+                recordSession {
+                    embrace.setUserIdentifier("pseudo-123")
+                }
+                recordSession {
+                    embrace.clearUserIdentifier()
+                }
+            },
+            otelExportAssertion = {
+                val sessions = awaitSpans(2) { it.name == "emb-session" }
+                assertEquals("pseudo-123", sessions[0].attributes.toStringMap()[UserAttributes.USER_ID])
+                assertFalse(sessions[1].attributes.toStringMap().containsKey(UserAttributes.USER_ID))
+            }
+        )
+    }
 }

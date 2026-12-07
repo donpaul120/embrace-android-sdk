@@ -189,24 +189,17 @@ internal fun ModuleGraph.markSdkInitComplete() {
 }
 
 /**
- * Exports the user identifier (Embrace.setUserIdentifier) as the OTel attribute `user.id`: on every span at
- * start, on the current session span when it changes, and on every log/event. Only the identifier is
- * exported, never the user name or email, so callers must pass an opaque (pseudonymous) ID.
+ * Exports the user identifier (Embrace.setUserIdentifier) as the OTel attribute `user.id` on every span at start
+ * and on every log/event. Only the identifier is exported, never the user name or email, so callers must pass an
+ * opaque (pseudonymous) ID. The session span's `user.id` is kept current by the user service, like
+ * `emb.user.identifier`.
  */
 private fun ModuleGraph.exportUserIdentifier() {
     val userService = essentialServiceModule.userService
     val current = AtomicReference(userService.getUserInfo().userId?.takeIf { it.isNotBlank() })
     openTelemetryModule.otelSdkConfig.userIdProvider = current::get
     userService.addUserInfoListener {
-        val userId = userService.getUserInfo().userId?.takeIf { it.isNotBlank() }
-        if (current.getAndSet(userId) != userId) {
-            val destination = essentialServiceModule.telemetryDestination
-            if (userId != null) {
-                destination.addSessionPartAttribute(UserAttributes.USER_ID, userId)
-            } else {
-                destination.removeSessionPartAttribute(UserAttributes.USER_ID)
-            }
-        }
+        current.set(userService.getUserInfo().userId?.takeIf { it.isNotBlank() })
     }
 }
 
